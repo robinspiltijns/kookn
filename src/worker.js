@@ -39,6 +39,7 @@ async function db(env) {
         "visitor TEXT NOT NULL, created INTEGER NOT NULL)"
     );
     await env.DB.exec("CREATE INDEX IF NOT EXISTS comments_recipe ON comments (recipe, approved, created)");
+    try { await env.DB.exec("ALTER TABLE comments ADD COLUMN ai_check TEXT"); } catch { /* already there */ }
     await env.DB.exec(
       "CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, " +
         "expires INTEGER NOT NULL, revoked INTEGER, created INTEGER NOT NULL)"
@@ -154,6 +155,7 @@ const ERRORS = {
   name: "Please fill in your name (max 50 characters).",
   long: "That comment is too long (max 2000 characters).",
   photo: "That photo couldn't be used. Please send a JPEG, PNG or WebP under 15 MB.",
+  blocked: "That photo can't be posted here. Food pictures only, please!",
   slow: "You've posted a lot just now. Please try again in a few minutes.",
   busy: "We can't take new posts right now. Please try again later.",
 };
@@ -210,9 +212,16 @@ async function postComment(request, env, url) {
   const today = await d.prepare("SELECT COUNT(*) AS n FROM comments WHERE created > ?").bind(Date.now() - 86_400_000).first("n");
   if (today >= MAX_PER_DAY) return back("error=busy");
 
-  let photo = null, w = null, h = null;
+  let photo = null, w = null, h = null, aiCheck = null;
   if (hasPhoto) {
     if (file.size > MAX_PHOTO_BYTES || !PHOTO_TYPES.includes(file.type)) return back("error=photo");
+    if (env.PHOTO_FILTER) {
+      aiCheck = await checkPhoto(file, env);
+      if (aiCheck.startsWith("blocked")) {
+        console.log("photo blocked", { recipe: slug, visitor, aiCheck });
+        return back("error=blocked"); // never stored anywhere
+      }
+    }
     try {
       ({ photo, w, h } = await storePhoto(file, env));
     } catch (e) {
@@ -222,8 +231,8 @@ async function postComment(request, env, url) {
   }
 
   await d
-    .prepare("INSERT INTO comments (recipe, name, body, photo, photo_w, photo_h, approved, visitor, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .bind(slug, name, body, photo, w, h, needsApproval(env, photo) ? 0 : 1, visitor, Date.now())
+    .prepare("INSERT INTO comments (recipe, name, body, photo, photo_w, photo_h, approved, visitor, created, ai_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    .bind(slug, name, body, photo, w, h, needsApproval(env, photo) ? 0 : 1, visitor, Date.now(), aiCheck)
     .run();
   return back(needsApproval(env, photo) ? "sent=review" : "sent=1");
 }
@@ -238,6 +247,48 @@ async function visitorId(request) {
   const day = new Date().toISOString().slice(0, 10);
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${ip}|${day}|kookn`));
   return [...new Uint8Array(hash)].slice(0, 12).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- automatic photo filter ----------
+//
+// A vision model (Gemma 4 on Workers AI, free daily allowance) looks at a small copy of the photo.
+// Returns "blocked: …" for explicit images, "passed" for clean ones, or "unavailable" if the check
+// couldn't run. Anything not blocked still goes through the approval queue when that's switched on.
+
+const FILTER_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+const FILTER_PROMPT =
+  "You moderate photo uploads for a family-friendly cooking website. Look at the image. " +
+  "Does it show nudity, genitals, sexual content, a phallic object or gesture meant as a joke, gore, or other obscene content? " +
+  'Answer with only JSON: {"explicit": true or false, "reason": "a few words"}';
+
+async function checkPhoto(file, env) {
+  try {
+    const small = await env.IMAGES.input(file.stream())
+      .transform({ width: 512, height: 512, fit: "scale-down" })
+      .output({ format: "image/jpeg", quality: 70 });
+    const bytes = new Uint8Array(await small.response().arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    const dataUri = `data:image/jpeg;base64,${btoa(bin)}`;
+
+    const out = await env.AI.run(FILTER_MODEL, {
+      messages: [{ role: "user", content: [
+        { type: "text", text: FILTER_PROMPT },
+        { type: "image_url", image_url: { url: dataUri } },
+      ] }],
+      max_tokens: 60,
+      temperature: 0,
+    });
+    const text = typeof out?.response === "string" ? out.response
+      : out?.choices?.[0]?.message?.content ?? JSON.stringify(out?.response ?? out);
+    const m = text.match(/"explicit"\s*:\s*(true|false)/i);
+    if (!m) return "unavailable";
+    const reason = (text.match(/"reason"\s*:\s*"([^"]{0,80})/) || [])[1] || "";
+    return m[1].toLowerCase() === "true" ? `blocked: ${reason}` : "passed";
+  } catch (e) {
+    console.error("photo filter failed", e);
+    return "unavailable";
+  }
 }
 
 // Re-encode the upload as WebP in two sizes. Re-encoding drops the original metadata (incl. GPS location).
@@ -450,7 +501,7 @@ async function admin(request, env, url) {
   const pending = (await d.prepare("SELECT * FROM comments WHERE approved = 0 ORDER BY created DESC").all()).results;
   const live = (await d.prepare("SELECT * FROM comments WHERE approved = 1 ORDER BY created DESC LIMIT 50").all()).results;
   const row = (c, buttons) =>
-    `<article>\n<p><a href="/recipes/${c.recipe}#comments">${esc(c.recipe)}</a></p>\n` +
+    `<article>\n<p><a href="/recipes/${c.recipe}#comments">${esc(c.recipe)}</a>${c.ai_check ? ` <small>· AI check: ${esc(c.ai_check)}</small>` : ""}</p>\n` +
     commentHtml(c).replace(/^<article>\n|<\/article>\n$/g, "") +
     buttons.map(([a, label]) => `<form method="post" style="display:inline"><input type="hidden" name="id" value="${c.id}"><button name="action" value="${a}">${label}</button></form>`).join(" ") +
     "\n<hr>\n</article>\n";
