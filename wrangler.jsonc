@@ -24,8 +24,9 @@
   "vars": {
     // true = comments need your approval at /admin before they show up
     "REQUIRE_APPROVAL": false,
-    // true = posts with a photo wait for your approval at /admin; text-only posts still go live straight away
-    "REQUIRE_PHOTO_APPROVAL": true,
+    // true = every post with a photo waits for your approval at /admin.
+    // false = photos that pass the AI filter go live straight away (if the filter can't run, they still wait)
+    "REQUIRE_PHOTO_APPROVAL": false,
     // true = an AI model checks every uploaded photo and rejects explicit ones before they're stored
     "PHOTO_FILTER": true
   }

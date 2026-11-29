@@ -232,13 +232,17 @@ async function postComment(request, env, url) {
 
   await d
     .prepare("INSERT INTO comments (recipe, name, body, photo, photo_w, photo_h, approved, visitor, created, ai_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .bind(slug, name, body, photo, w, h, needsApproval(env, photo) ? 0 : 1, visitor, Date.now(), aiCheck)
+    .bind(slug, name, body, photo, w, h, needsApproval(env, photo, aiCheck) ? 0 : 1, visitor, Date.now(), aiCheck)
     .run();
-  return back(needsApproval(env, photo) ? "sent=review" : "sent=1");
+  return back(needsApproval(env, photo, aiCheck) ? "sent=review" : "sent=1");
 }
 
-function needsApproval(env, photo) {
-  return Boolean(env.REQUIRE_APPROVAL || (photo && env.REQUIRE_PHOTO_APPROVAL));
+function needsApproval(env, photo, aiCheck) {
+  if (env.REQUIRE_APPROVAL) return true;
+  if (!photo) return false;
+  if (env.REQUIRE_PHOTO_APPROVAL) return true;
+  // Photos the AI filter approved go live; if the filter couldn't run, the photo waits for you.
+  return Boolean(env.PHOTO_FILTER && aiCheck !== "passed");
 }
 
 // A daily-changing hash of the visitor's IP: enough to rate-limit, without storing the IP itself.
