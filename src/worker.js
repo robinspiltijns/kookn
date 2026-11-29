@@ -155,7 +155,7 @@ const ERRORS = {
   name: "Please fill in your name (max 50 characters).",
   long: "That comment is too long (max 2000 characters).",
   photo: "That photo couldn't be used. Please send a JPEG, PNG or WebP under 15 MB.",
-  blocked: "That photo can't be posted here. Food pictures only, please!",
+  blocked: "No naughty pictures!! 😡",
   slow: "You've posted a lot just now. Please try again in a few minutes.",
   busy: "We can't take new posts right now. Please try again later.",
 };
