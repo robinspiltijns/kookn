@@ -22,6 +22,8 @@
   "images": { "binding": "IMAGES" },
   "vars": {
     // true = comments need your approval at /admin before they show up
-    "REQUIRE_APPROVAL": false
+    "REQUIRE_APPROVAL": false,
+    // true = posts with a photo wait for your approval at /admin; text-only posts still go live straight away
+    "REQUIRE_PHOTO_APPROVAL": true
   }
 }

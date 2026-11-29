@@ -70,8 +70,8 @@ async function recipePage(request, env, url) {
   let html = results.map(commentHtml).join("");
   const sent = url.searchParams.get("sent");
   if (sent) {
-    const msg = env.REQUIRE_APPROVAL
-      ? "Thanks! Your post will show up here once it's approved."
+    const msg = sent === "review"
+      ? "Thanks! Your post will show up here once the photo is approved."
       : "Thanks! Your post is up.";
     html += `<p><b>${msg}</b></p>\n`;
   }
@@ -223,9 +223,13 @@ async function postComment(request, env, url) {
 
   await d
     .prepare("INSERT INTO comments (recipe, name, body, photo, photo_w, photo_h, approved, visitor, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .bind(slug, name, body, photo, w, h, env.REQUIRE_APPROVAL ? 0 : 1, visitor, Date.now())
+    .bind(slug, name, body, photo, w, h, needsApproval(env, photo) ? 0 : 1, visitor, Date.now())
     .run();
-  return back("sent=1");
+  return back(needsApproval(env, photo) ? "sent=review" : "sent=1");
+}
+
+function needsApproval(env, photo) {
+  return Boolean(env.REQUIRE_APPROVAL || (photo && env.REQUIRE_PHOTO_APPROVAL));
 }
 
 // A daily-changing hash of the visitor's IP: enough to rate-limit, without storing the IP itself.
