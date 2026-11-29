@@ -2,6 +2,8 @@
   "name": "kookn",
   "main": "src/worker.js",
   "compatibility_date": "2026-11-17",
+  // Logs visible in the dashboard under the Worker → Observability
+  "observability": { "enabled": true },
   "routes": [
     { "pattern": "kookn.be", "custom_domain": true },
     { "pattern": "www.kookn.be", "custom_domain": true }

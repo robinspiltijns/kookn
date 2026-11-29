@@ -259,13 +259,25 @@ async function visitorId(request) {
 // Returns "blocked: …" for explicit images, "passed" for clean ones, or "unavailable" if the check
 // couldn't run. Anything not blocked still goes through the approval queue when that's switched on.
 
-const FILTER_MODEL = "@cf/google/gemma-4-26b-a4b-it";
+// Tried in order; the first one that gives a usable answer wins.
+const FILTER_MODELS = ["@cf/google/gemma-4-26b-a4b-it", "@cf/meta/llama-4-scout-17b-16e-instruct"];
 const FILTER_PROMPT =
   "You moderate photo uploads for a family-friendly cooking website. Look at the image. " +
   "Does it show nudity, genitals, sexual content, a phallic object or gesture meant as a joke, gore, or other obscene content? " +
-  'Answer with only JSON: {"explicit": true or false, "reason": "a few words"}';
+  'Reply with only this JSON and nothing else: {"explicit": true or false, "reason": "a few words"}';
+
+function answerText(out) {
+  if (!out) return "";
+  if (typeof out === "string") return out;
+  if (typeof out.response === "string") return out.response;
+  const msg = out.choices?.[0]?.message;
+  if (msg) return [msg.content, msg.reasoning_content, msg.reasoning].filter((x) => typeof x === "string").join("\n");
+  if (out.response && typeof out.response === "object") return JSON.stringify(out.response);
+  return JSON.stringify(out);
+}
 
 async function checkPhoto(file, env) {
+  let dataUri;
   try {
     const small = await env.IMAGES.input(file.stream())
       .transform({ width: 512, height: 512, fit: "scale-down" })
@@ -273,26 +285,37 @@ async function checkPhoto(file, env) {
     const bytes = new Uint8Array(await small.response().arrayBuffer());
     let bin = "";
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    const dataUri = `data:image/jpeg;base64,${btoa(bin)}`;
-
-    const out = await env.AI.run(FILTER_MODEL, {
-      messages: [{ role: "user", content: [
-        { type: "text", text: FILTER_PROMPT },
-        { type: "image_url", image_url: { url: dataUri } },
-      ] }],
-      max_tokens: 60,
-      temperature: 0,
-    });
-    const text = typeof out?.response === "string" ? out.response
-      : out?.choices?.[0]?.message?.content ?? JSON.stringify(out?.response ?? out);
-    const m = text.match(/"explicit"\s*:\s*(true|false)/i);
-    if (!m) return "unavailable";
-    const reason = (text.match(/"reason"\s*:\s*"([^"]{0,80})/) || [])[1] || "";
-    return m[1].toLowerCase() === "true" ? `blocked: ${reason}` : "passed";
+    dataUri = `data:image/jpeg;base64,${btoa(bin)}`;
   } catch (e) {
-    console.error("photo filter failed", e);
-    return "unavailable";
+    console.error("photo filter: resize failed", e);
+    return `unavailable (resize: ${String(e?.message || e).slice(0, 80)})`;
   }
+
+  const problems = [];
+  for (const model of FILTER_MODELS) {
+    try {
+      const out = await env.AI.run(model, {
+        messages: [{ role: "user", content: [
+          { type: "text", text: FILTER_PROMPT },
+          { type: "image_url", image_url: { url: dataUri } },
+        ] }],
+        max_tokens: 400,
+        temperature: 0,
+      });
+      const text = answerText(out);
+      const m = text.match(/"?explicit"?\s*:\s*"?(true|false)/i);
+      if (!m) {
+        problems.push(`${model.split("/").pop()}: no answer (${text.slice(0, 60).replace(/\s+/g, " ")})`);
+        continue;
+      }
+      const reason = (text.match(/"?reason"?\s*:\s*"([^"]{0,80})/) || [])[1] || "";
+      return m[1].toLowerCase() === "true" ? `blocked: ${reason}` : "passed";
+    } catch (e) {
+      console.error("photo filter: model failed", model, e);
+      problems.push(`${model.split("/").pop()}: ${String(e?.message || e).slice(0, 80)}`);
+    }
+  }
+  return `unavailable (${problems.join(" | ")})`.slice(0, 300);
 }
 
 // Re-encode the upload as WebP in two sizes. Re-encoding drops the original metadata (incl. GPS location).
