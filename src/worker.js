@@ -242,7 +242,7 @@ function needsApproval(env, photo, aiCheck) {
   if (!photo) return false;
   if (env.REQUIRE_PHOTO_APPROVAL) return true;
   // Photos the AI filter approved go live; if the filter couldn't run, the photo waits for you.
-  return Boolean(env.PHOTO_FILTER && aiCheck !== "passed");
+  return Boolean(env.PHOTO_FILTER && !(aiCheck || "").startsWith("passed"));
 }
 
 // A daily-changing hash of the visitor's IP: enough to rate-limit, without storing the IP itself.
@@ -309,7 +309,8 @@ async function checkPhoto(file, env) {
         continue;
       }
       const reason = (text.match(/"?reason"?\s*:\s*"([^"]{0,80})/) || [])[1] || "";
-      return m[1].toLowerCase() === "true" ? `blocked: ${reason}` : "passed";
+      const via = `${model.split("/").pop()}${problems.length ? ` after ${problems.join(" | ")}` : ""}`.slice(0, 200);
+      return m[1].toLowerCase() === "true" ? `blocked: ${reason} (${via})` : `passed (${via})`;
     } catch (e) {
       console.error("photo filter: model failed", model, e);
       problems.push(`${model.split("/").pop()}: ${String(e?.message || e).slice(0, 80)}`);
