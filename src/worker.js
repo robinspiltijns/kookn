@@ -40,6 +40,7 @@ async function db(env) {
     );
     await env.DB.exec("CREATE INDEX IF NOT EXISTS comments_recipe ON comments (recipe, approved, created)");
     try { await env.DB.exec("ALTER TABLE comments ADD COLUMN ai_check TEXT"); } catch { /* already there */ }
+    await env.DB.exec("CREATE TABLE IF NOT EXISTS post_nonces (nonce TEXT PRIMARY KEY, content TEXT NOT NULL, created INTEGER NOT NULL)");
     await env.DB.exec(
       "CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, " +
         "expires INTEGER NOT NULL, revoked INTEGER, created INTEGER NOT NULL)"
@@ -83,7 +84,13 @@ async function recipePage(request, env, url) {
   headers.set("Cache-Control", "no-cache");
   headers.delete("ETag");
   return new HTMLRewriter()
-    .on("form[method=post]", { element(el) { if (html) el.before(html, { html: true }); } })
+    .on("form[method=post]", {
+      element(el) {
+        // One-time code per page view, so a double tap on "Post" can't create the same post twice.
+        el.prepend(`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">`, { html: true });
+        if (html) el.before(html, { html: true });
+      },
+    })
     .transform(new Response(page.body, { status: 200, headers }));
 }
 
@@ -203,6 +210,20 @@ async function postComment(request, env, url) {
 
   const d = await db(env);
   const visitor = await visitorId(request);
+
+  // Double-submit guard: the first request with this form's code wins; an identical repeat is ignored.
+  const nonce = (form.get("nonce") || "").toString();
+  if (/^[0-9a-f-]{36}$/.test(nonce)) {
+    const content = await sha256(`${slug}|${name}|${body}|${hasPhoto ? file.size : 0}`);
+    const fresh = await d.prepare("INSERT INTO post_nonces (nonce, content, created) VALUES (?, ?, ?) ON CONFLICT(nonce) DO NOTHING")
+      .bind(nonce, content, Date.now()).run();
+    if (!fresh.meta.changes) {
+      const seen = await d.prepare("SELECT content FROM post_nonces WHERE nonce = ?").bind(nonce).first("content");
+      if (seen === content) return back("sent=1");
+      // Same form, different content (e.g. after pressing Back): treat it as a new post.
+    }
+    await d.prepare("DELETE FROM post_nonces WHERE created < ?").bind(Date.now() - 86_400_000).run();
+  }
   const since = Date.now() - RATE_LIMIT.minutes * 60_000;
   const recent = await d.prepare("SELECT COUNT(*) AS n FROM comments WHERE visitor = ? AND created > ?").bind(visitor, since).first("n");
   if (recent >= RATE_LIMIT.posts) return back("error=slow");
