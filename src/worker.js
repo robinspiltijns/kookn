@@ -10,7 +10,7 @@ const MAX_PENDING = 50;
 const MAX_PER_DAY = 100; // site-wide, so a flood can't fill storage even when posts go live straight away
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -19,7 +19,7 @@ export default {
     if (path.startsWith("/u/")) return servePhoto(path.slice(3), env);
     if (path === "/admin" || path.startsWith("/admin/")) return admin(request, env, url);
     if (path.startsWith("/recipes/")) {
-      if (request.method === "POST") return postComment(request, env, url);
+      if (request.method === "POST") return postComment(request, env, url, ctx);
       if (request.method === "GET" || request.method === "HEAD") return recipePage(request, env, url);
       return new Response("Method not allowed", { status: 405 });
     }
@@ -40,7 +40,9 @@ async function db(env) {
     );
     await env.DB.exec("CREATE INDEX IF NOT EXISTS comments_recipe ON comments (recipe, approved, created)");
     try { await env.DB.exec("ALTER TABLE comments ADD COLUMN ai_check TEXT"); } catch { /* already there */ }
-    await env.DB.exec("CREATE TABLE IF NOT EXISTS post_nonces (nonce TEXT PRIMARY KEY, content TEXT NOT NULL, created INTEGER NOT NULL)");
+    try { await env.DB.exec("ALTER TABLE comments ADD COLUMN nonce TEXT"); } catch { /* already there */ }
+    await env.DB.exec("CREATE UNIQUE INDEX IF NOT EXISTS comments_nonce ON comments (nonce)");
+    await env.DB.exec("DROP TABLE IF EXISTS post_nonces");
     await env.DB.exec(
       "CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, " +
         "expires INTEGER NOT NULL, revoked INTEGER, created INTEGER NOT NULL)"
@@ -88,6 +90,7 @@ async function recipePage(request, env, url) {
       element(el) {
         // One-time code per page view, so a double tap on "Post" can't create the same post twice.
         el.prepend(`<input type="hidden" name="nonce" value="${crypto.randomUUID()}">`, { html: true });
+        el.append(`<p><small>Posting with a photo takes a few seconds: it's uploaded and checked first.</small></p>`, { html: true });
         if (html) el.before(html, { html: true });
       },
     })
@@ -184,7 +187,7 @@ function esc(s) {
 
 // ---------- posting ----------
 
-async function postComment(request, env, url) {
+async function postComment(request, env, url, ctx) {
   const slug = slugOf(url);
   const back = (q) => Response.redirect(`${url.origin}/recipes/${slug}?${q}#comments`, 303);
   if (!slug) return new Response("Not found", { status: 404 });
@@ -211,18 +214,14 @@ async function postComment(request, env, url) {
   const d = await db(env);
   const visitor = await visitorId(request);
 
-  // Double-submit guard: the first request with this form's code wins; an identical repeat is ignored.
-  const nonce = (form.get("nonce") || "").toString();
-  if (/^[0-9a-f-]{36}$/.test(nonce)) {
-    const content = await sha256(`${slug}|${name}|${body}|${hasPhoto ? file.size : 0}`);
-    const fresh = await d.prepare("INSERT INTO post_nonces (nonce, content, created) VALUES (?, ?, ?) ON CONFLICT(nonce) DO NOTHING")
-      .bind(nonce, content, Date.now()).run();
-    if (!fresh.meta.changes) {
-      const seen = await d.prepare("SELECT content FROM post_nonces WHERE nonce = ?").bind(nonce).first("content");
-      if (seen === content) return back("sent=1");
-      // Same form, different content (e.g. after pressing Back): treat it as a new post.
-    }
-    await d.prepare("DELETE FROM post_nonces WHERE created < ?").bind(Date.now() - 86_400_000).run();
+  // Double-submit guard: each form has a one-time code that is stored *with* the saved post.
+  // If a post with this code and the same content already exists, this is a repeat tap: don't save it again.
+  let nonce = (form.get("nonce") || "").toString();
+  if (!/^[0-9a-f-]{36}$/.test(nonce)) nonce = null;
+  if (nonce) {
+    const prev = await d.prepare("SELECT name, body FROM comments WHERE nonce = ?").bind(nonce).first();
+    if (prev && prev.name === name && prev.body === body) return back("sent=1");
+    if (prev) nonce = `${nonce}-${crypto.randomUUID().slice(0, 8)}`; // same form, new content (after Back)
   }
   const since = Date.now() - RATE_LIMIT.minutes * 60_000;
   const recent = await d.prepare("SELECT COUNT(*) AS n FROM comments WHERE visitor = ? AND created > ?").bind(visitor, since).first("n");
@@ -233,29 +232,87 @@ async function postComment(request, env, url) {
   const today = await d.prepare("SELECT COUNT(*) AS n FROM comments WHERE created > ?").bind(Date.now() - 86_400_000).first("n");
   if (today >= MAX_PER_DAY) return back("error=busy");
 
-  let photo = null, w = null, h = null, aiCheck = null;
-  if (hasPhoto) {
-    if (file.size > MAX_PHOTO_BYTES || !PHOTO_TYPES.includes(file.type)) return back("error=photo");
+  // Returns false when a simultaneous identical tap already saved this post.
+  const save = async (photo, w, h, aiCheck) => {
+    const r = await d
+      .prepare("INSERT INTO comments (recipe, name, body, photo, photo_w, photo_h, approved, visitor, created, ai_check, nonce) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(nonce) DO NOTHING")
+      .bind(slug, name, body, photo, w, h, needsApproval(env, photo, aiCheck) ? 0 : 1, visitor, Date.now(), aiCheck, nonce)
+      .run();
+    if (!r.meta.changes && photo) await env.PHOTOS.delete([`${photo}-640.webp`, `${photo}-1280.webp`]);
+    return true;
+  };
+
+  // Text only: quick, so just save and go back.
+  if (!hasPhoto) {
+    await save(null, null, null, null);
+    return back(needsApproval(env, null, null) ? "sent=review" : "sent=1");
+  }
+  if (file.size > MAX_PHOTO_BYTES || !PHOTO_TYPES.includes(file.type)) return back("error=photo");
+
+  // With a photo: answer right away with a page that fills in step by step (no JavaScript needed).
+  const recipeUrl = `/recipes/${slug}#comments`;
+  return progressPage(ctx, async (step, done) => {
+    step("✓ Photo received");
+    let aiCheck = null;
     if (env.PHOTO_FILTER) {
+      step("Checking your photo…");
       aiCheck = await checkPhoto(file, env);
       if (aiCheck.startsWith("blocked")) {
         console.log("photo blocked", { recipe: slug, visitor, aiCheck });
-        return back("error=blocked"); // never stored anywhere
+        return done(false, "✗ No naughty pictures!! 😡", "Your post was not saved.", recipeUrl, 4); // never stored
       }
+      step(aiCheck.startsWith("passed") ? "✓ Photo looks good" : "Couldn't check the photo automatically, so it will be reviewed first.");
     }
+    step("Saving…");
+    let photo, w, h;
     try {
       ({ photo, w, h } = await storePhoto(file, env));
     } catch (e) {
       console.error("photo failed", e);
-      return back("error=photo");
+      return done(false, "✗ That photo couldn't be used.", "Please try a JPEG, PNG or WebP under 15 MB.", recipeUrl, 6);
     }
-  }
+    await save(photo, w, h, aiCheck);
+    return needsApproval(env, photo, aiCheck)
+      ? done(true, "✓ Sent!", "Your post will show up once it's approved.", recipeUrl, 3)
+      : done(true, "✓ Posted!", "Taking you back to the recipe…", recipeUrl, 2);
+  });
+}
 
-  await d
-    .prepare("INSERT INTO comments (recipe, name, body, photo, photo_w, photo_h, approved, visitor, created, ai_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-    .bind(slug, name, body, photo, w, h, needsApproval(env, photo, aiCheck) ? 0 : 1, visitor, Date.now(), aiCheck)
-    .run();
-  return back(needsApproval(env, photo, aiCheck) ? "sent=review" : "sent=1");
+// Streams a small HTML page: each step appears as soon as it happens, then the browser
+// goes back to the recipe by itself (meta refresh), with a link as a fallback.
+function progressPage(ctx, work) {
+  const { readable, writable } = new TransformStream();
+  const writer = writable.getWriter();
+  const write = (html) => writer.write(enc.encode(html));
+  // Padding makes browsers start showing the page right away instead of waiting for more data.
+  write(`<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="robots" content="noindex">
+<title>Posting… · Kookn</title>
+<style>body{max-width:40em;margin:auto;padding:1em;line-height:1.5}</style>
+<h1>Posting your photo</h1>
+<!--${" ".repeat(2048)}-->
+`);
+  const step = (text) => write(`<p>${text}</p>\n`);
+  const done = (ok, title, detail, back, seconds) => write(
+    `<h2>${title}</h2>\n<p>${detail}</p>\n<p><a href="${back}">${ok ? "Back to the recipe" : "Back to the recipe to try again"}</a></p>\n` +
+    `<meta http-equiv="refresh" content="${seconds};url=${back}">\n`
+  );
+  ctx.waitUntil((async () => {
+    try {
+      await work(step, done);
+    } catch (e) {
+      console.error("posting failed", e);
+      await done(false, "✗ Something went wrong.", "Your post may not have been saved. Please try again.", "/", 6);
+    } finally {
+      await writer.close();
+    }
+  })());
+  return new Response(readable, {
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store, no-transform", "X-Content-Type-Options": "nosniff" },
+  });
 }
 
 function needsApproval(env, photo, aiCheck) {
