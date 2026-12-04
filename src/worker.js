@@ -250,7 +250,8 @@ async function postComment(request, env, url, ctx) {
   if (file.size > MAX_PHOTO_BYTES || !PHOTO_TYPES.includes(file.type)) return back("error=photo");
 
   // With a photo: answer right away with a page that fills in step by step (no JavaScript needed).
-  const recipeUrl = `/recipes/${slug}#comments`;
+  // A query string makes these real page loads (a bare "#comments" on the same address would only scroll).
+  const retryUrl = `/recipes/${slug}?retry=1#comments`;
   return progressPage(ctx, async (step, done) => {
     step("✓ Photo received");
     let aiCheck = null;
@@ -259,7 +260,7 @@ async function postComment(request, env, url, ctx) {
       aiCheck = await checkPhoto(file, env);
       if (aiCheck.startsWith("blocked")) {
         console.log("photo blocked", { recipe: slug, visitor, aiCheck });
-        return done(false, "✗ No naughty pictures!! 😡", "Your post was not saved.", recipeUrl, 4); // never stored
+        return done(false, "✗ No naughty pictures!! 😡", "Your post was not saved.", retryUrl, 4); // never stored
       }
       step(aiCheck.startsWith("passed") ? "✓ Photo looks good" : "Couldn't check the photo automatically, so it will be reviewed first.");
     }
@@ -269,12 +270,13 @@ async function postComment(request, env, url, ctx) {
       ({ photo, w, h } = await storePhoto(file, env));
     } catch (e) {
       console.error("photo failed", e);
-      return done(false, "✗ That photo couldn't be used.", "Please try a JPEG, PNG or WebP under 15 MB.", recipeUrl, 6);
+      return done(false, "✗ That photo couldn't be used.", "Please try a JPEG, PNG or WebP under 15 MB.", retryUrl, 6);
     }
     await save(photo, w, h, aiCheck);
+    // Success: go on right away. Live posts land on the home page, where they're the Community highlight.
     return needsApproval(env, photo, aiCheck)
-      ? done(true, "✓ Sent!", "Your post will show up once it's approved.", recipeUrl, 3)
-      : done(true, "✓ Posted!", "Taking you back to the recipe…", recipeUrl, 2);
+      ? done(true, "✓ Sent!", "Your post will show up once it's approved.", `/recipes/${slug}?sent=review#comments`, 0)
+      : done(true, "✓ Posted!", "Taking you to the home page…", "/", 0);
   });
 }
 
@@ -297,7 +299,7 @@ function progressPage(ctx, work) {
 `);
   const step = (text) => write(`<p>${text}</p>\n`);
   const done = (ok, title, detail, back, seconds) => write(
-    `<h2>${title}</h2>\n<p>${detail}</p>\n<p><a href="${back}">${ok ? "Back to the recipe" : "Back to the recipe to try again"}</a></p>\n` +
+    `<h2>${title}</h2>\n<p>${detail}</p>\n<p><a href="${back}">${ok ? (back === "/" ? "Go to the home page" : "Back to the recipe") : "Back to the recipe to try again"}</a></p>\n` +
     `<meta http-equiv="refresh" content="${seconds};url=${back}">\n`
   );
   ctx.waitUntil((async () => {
